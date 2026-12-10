@@ -1,0 +1,242 @@
+
+from pathlib import Path
+
+import joblib
+import numpy as np
+import tensorflow as tf
+from ember.features import PEFeatureExtractor
+import subprocess
+import asyncio
+
+
+AI_DIR = Path(__file__).resolve().parent
+MODEL_PATH = AI_DIR / "models" / "ember_mlp.keras"
+SCALER_PATH = AI_DIR / "models" / "ember_scaler.joblib"
+
+# Prototype limits; adjust based on your application's upload policy.
+MAX_SCAN_SIZE = 100 * 1024 * 1024
+MALICIOUS_THRESHOLD = 0.5
+
+_model = None
+_scaler = None
+_extractor = None
+
+
+def _load_components():
+    """Load the model and feature extractor once per process."""
+    global _model, _scaler, _extractor
+
+    if _model is None:
+        if not MODEL_PATH.is_file() or not SCALER_PATH.is_file():
+            raise FileNotFoundError("AI model or scaler file is missing.")
+
+        _model = tf.keras.models.load_model(MODEL_PATH)
+        _scaler = joblib.load(SCALER_PATH)
+        _extractor = PEFeatureExtractor(2)
+
+    return _model, _scaler, _extractor
+
+
+def scan_file(file_path: str | Path) -> dict:
+    """Return an AI score for a supported Windows PE executable.
+
+    A low score does not guarantee that a file is safe.
+    """
+    path = Path(file_path)
+
+    result = {
+        "scan_status": "unknown",
+        "prediction": None,
+        "malicious_probability": None,
+        "risk_score": None,
+        "message": None,
+    }
+
+    try:
+        if not path.is_file():
+            result["message"] = "File not found."
+            return result
+
+        size = path.stat().st_size
+
+        if size == 0:
+            result["message"] = "Empty files cannot be scanned."
+            return result
+
+        if size > MAX_SCAN_SIZE:
+            result["message"] = "File exceeds the AI scanner size limit."
+            return result
+
+        # EMBER is designed for Windows PE files, not arbitrary documents.
+        with path.open("rb") as file:
+            signature = file.read(2)
+
+        if signature != b"MZ":
+            result["message"] = (
+                "Unsupported file type. This scanner currently supports "
+                "Windows PE executables and DLLs only."
+            )
+            return result
+
+        model, scaler, extractor = _load_components()
+        file_bytes = path.read_bytes()
+
+        raw_features = extractor.raw_features(file_bytes)
+        features = extractor.process_raw_features(raw_features)
+
+        features = np.asarray(features, dtype=np.float32).reshape(1, -1)
+
+        if features.shape[1] != 2381:
+            result["scan_status"] = "scan_error"
+            result["message"] = "Unexpected feature count."
+            return result
+
+        if not np.isfinite(features).all():
+            result["scan_status"] = "scan_error"
+            result["message"] = "Invalid feature values."
+            return result
+
+        scaled_features = scaler.transform(features)
+        probability = float(
+            model.predict(scaled_features, verbose=0)[0][0]
+        )
+
+        if not np.isfinite(probability) or not 0 <= probability <= 1:
+            result["scan_status"] = "scan_error"
+            result["message"] = "Model returned an invalid score."
+            return result
+
+        prediction = (
+            "likely_malicious"
+            if probability >= MALICIOUS_THRESHOLD
+            else "low_malicious_score"
+        )
+
+        result.update({
+            "scan_status": "completed",
+            "prediction": prediction,
+            "malicious_probability": round(probability, 6),
+            "risk_score": round(probability * 100, 2),
+            "message": (
+                "AI screening result only; a low score does not guarantee "
+                "that the file is safe."
+            ),
+        })
+
+        return result
+
+    except Exception:
+        # Don't expose internal paths or exception details to API clients.
+        result["scan_status"] = "scan_error"
+        result["message"] = (
+            "The AI scan could not be completed. Do not treat this file "
+            "as verified safe."
+        )
+        return result
+
+CLAMAV_EXE = Path(r"C:\Program Files\ClamAV\clamscan.exe")
+CLAMAV_DATABASE = Path(r"C:\Program Files\ClamAV\database")
+
+
+def scan_with_clamav(file_path: str | Path) -> dict:
+    """Scan a file with ClamAV. Never treat scanner errors as clean."""
+    path = Path(file_path)
+
+    result = {
+        "scan_status": "scan_error",
+        "prediction": None,
+        "message": None,
+    }
+
+    try:
+        if not path.is_file():
+            result["message"] = "File not found."
+            return result
+
+        if not CLAMAV_EXE.is_file() or not CLAMAV_DATABASE.is_dir():
+            result["message"] = "ClamAV executable or database is unavailable."
+            return result
+
+        completed = subprocess.run(
+            [
+                str(CLAMAV_EXE),
+                f"--database={CLAMAV_DATABASE}",
+                "--no-summary",
+                str(path.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        output = (completed.stdout or "") + "\n" + (completed.stderr or "")
+
+        if completed.returncode == 0:
+            result.update({
+                "scan_status": "completed",
+                "prediction": "no_known_threat_detected",
+                "message": "ClamAV did not detect a known threat.",
+            })
+        elif completed.returncode == 1:
+            finding = next(
+                (line.strip() for line in output.splitlines()
+                 if " FOUND" in line),
+                "ClamAV reported a threat.",
+            )
+            result.update({
+                "scan_status": "completed",
+                "prediction": "threat_detected",
+                "message": finding,
+            })
+        else:
+            result["message"] = (
+                "ClamAV could not complete the scan. Do not treat this file "
+                "as verified safe."
+            )
+
+    except subprocess.TimeoutExpired:
+        result["message"] = "ClamAV scan timed out."
+    except Exception:
+        result["message"] = (
+            "ClamAV scan failed. Do not treat this file as verified safe."
+        )
+
+    return result
+
+
+
+def scan_uploaded_file(file_path: str | Path) -> dict:
+    """Combine ClamAV and EMBER results without hiding incomplete scans."""
+
+    clamav = scan_with_clamav(file_path)
+    ai = scan_file(file_path)
+
+    clamav_threat = clamav.get("prediction") == "threat_detected"
+    ai_threat = ai.get("prediction") == "likely_malicious"
+
+    # A threat detected by either scanner takes priority.
+    if clamav_threat or ai_threat:
+        overall_status = "threat_detected"
+
+    # Both scanners must complete for the combined result
+    # to be considered fully screened.
+    elif (
+        clamav.get("scan_status") != "completed"
+        or ai.get("scan_status") != "completed"
+    ):
+        overall_status = "scan_incomplete"
+
+    else:
+        overall_status = "no_known_threat_detected"
+
+    return {
+        "overall_status": overall_status,
+        "clamav_scan": clamav,
+        "ember_ai_scan": ai,
+        "disclaimer": (
+            "Automated screening cannot guarantee that a file is safe."
+        ),
+    }
+

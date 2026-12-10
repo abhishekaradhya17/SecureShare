@@ -1,0 +1,53 @@
+# Frontend
+node_modules/
+dist/
+build/
+.vite/
+
+# Backend Python
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Machine learning datasets
+*.npy
+*.npz
+datasets/
+
+# Machine learning model files
+*.h5
+*.keras
+*.pkl
+*.joblib
+
+# File storage and malware samples
+uploads/
+quarantine/
+malware_samples/
+test-upload.txt
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
